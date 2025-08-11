@@ -235,64 +235,64 @@ base_extent_bump_alloc(base_t *base, edata_t *edata, size_t size,
 }
 
 /*
- * Allocate a block of virtual memory that is large enough to start with a
- * base_block_t header, followed by an object of specified size and alignment.
- * On success a pointer to the initialized base_block_t header is returned.
+ * Allocate a block of virtual memory that is large enough to start with a    	分配一块足够大的虚拟内存区域，该区域以一个 base_block_t 头部开始，
+ * base_block_t header, followed by an object of specified size and alignment. 	紧接着是一个指定大小和对齐要求的对象。
+ * On success a pointer to the initialized base_block_t header is returned.		如果分配成功，返回指向已初始化的 base_block_t 头部的指针。
  */
 static base_block_t *
 base_block_alloc(tsdn_t *tsdn, base_t *base, ehooks_t *ehooks, unsigned ind,
     pszind_t *pind_last, size_t *extent_sn_next, size_t size,
     size_t alignment) {
-	alignment = ALIGNMENT_CEILING(alignment, QUANTUM);
-	size_t usize = ALIGNMENT_CEILING(size, alignment);
-	size_t header_size = sizeof(base_block_t);
+	alignment = ALIGNMENT_CEILING(alignment, QUANTUM);				// 将对齐要求向上取整到量子（QUANTUM）的倍数（通常为 8 或 16 字节）
+	size_t usize = ALIGNMENT_CEILING(size, alignment);				// 将请求的大小向上取整到对齐边界
+	size_t header_size = sizeof(base_block_t);						// 头部结构体 base_block_t 的大小
 	size_t gap_size = ALIGNMENT_CEILING(header_size, alignment) -
-	    header_size;
+	    header_size;												// 计算头部之后、实际对象之前的“间隙”大小（为了满足对齐）
 	/*
-	 * Create increasingly larger blocks in order to limit the total number
-	 * of disjoint virtual memory ranges.  Choose the next size in the page
-	 * size class series (skipping size classes that are not a multiple of
-	 * HUGEPAGE), or a size large enough to satisfy the requested size and
-	 * alignment, whichever is larger.
+	 * Create increasingly larger blocks in order to limit the total number	创建逐渐增大的内存块，以限制虚拟内存中不连续区域的总数。
+	 * of disjoint virtual memory ranges.  Choose the next size in the page 下一个块的大小选择如下两者中较大的一个：
+	 * size class series (skipping size classes that are not a multiple of		1. 满足请求大小和对齐要求所需的最小大小（向上取整到大页 HUGEPAGE 边界）
+	 * HUGEPAGE), or a size large enough to satisfy the requested size and		2. 下一个页面大小类（page size class）的大小（跳过不是 HUGEPAGE 倍数的类）
+	 * alignment, whichever is larger.										目的是减少碎片并尽可能使用大页（Huge Pages）。
 	 */
 	size_t min_block_size = HUGEPAGE_CEILING(sz_psz2u(header_size + gap_size
-	    + usize));
+	    + usize));															// 最小所需块大小（向上取整到大页边界）		
 	pszind_t pind_next = (*pind_last + 1 < sz_psz2ind(SC_LARGE_MAXCLASS)) ?
-	    *pind_last + 1 : *pind_last;
-	size_t next_block_size = HUGEPAGE_CEILING(sz_pind2sz(pind_next));
+	    *pind_last + 1 : *pind_last;										// 下一个页面大小类索引
+	size_t next_block_size = HUGEPAGE_CEILING(sz_pind2sz(pind_next));		// 下一个建议块大小
 	size_t block_size = (min_block_size > next_block_size) ? min_block_size
-	    : next_block_size;
+	    : next_block_size;													// 实际分配的块大小取两者中的较大值
 	base_block_t *block = (base_block_t *)base_map(tsdn, ehooks, ind,
-	    block_size);
+	    block_size);														// 调用底层映射函数（通常使用 mmap）分配虚拟内存块		重要！！！										
 	if (block == NULL) {
 		return NULL;
 	}
 
-	if (metadata_thp_madvise()) {
+	if (metadata_thp_madvise()) {											// 如果启用了元数据大页（metadata THP）优化
 		void *addr = (void *)block;
 		assert(((uintptr_t)addr & HUGEPAGE_MASK) == 0 &&
-		    (block_size & HUGEPAGE_MASK) == 0);
+		    (block_size & HUGEPAGE_MASK) == 0);								// 断言：地址和大小都对齐到大页边界
 		if (opt_metadata_thp == metadata_thp_always) {
-			pages_huge(addr, block_size);
+			pages_huge(addr, block_size);									// 如果配置为 always，则主动提示内核使用大页
 		} else if (opt_metadata_thp == metadata_thp_auto &&
 		    base != NULL) {
-			/* base != NULL indicates this is not a new base. */
+			/* base != NULL indicates this is not a new base. */			/* base != NULL 表示这不是一个新的 base 实例（即已有元数据区） */
 			malloc_mutex_lock(tsdn, &base->mtx);
-			base_auto_thp_switch(tsdn, base);
+			base_auto_thp_switch(tsdn, base);								// 自动判断是否切换到大页模式
 			if (base->auto_thp_switched) {
-				pages_huge(addr, block_size);
+				pages_huge(addr, block_size);								// 如果已切换，则应用大页
 			}
 			malloc_mutex_unlock(tsdn, &base->mtx);
 		}
 	}
 
-	*pind_last = sz_psz2ind(block_size);
-	block->size = block_size;
-	block->next = NULL;
-	assert(block_size >= header_size);
-	base_edata_init(extent_sn_next, &block->edata,
-	    (void *)((uintptr_t)block + header_size), block_size - header_size);
-	return block;
+	*pind_last = sz_psz2ind(block_size);									// 更新最后一次使用的页面大小类索引
+	block->size = block_size;												// 设置块大小
+	block->next = NULL;														// 初始化链表指针
+	assert(block_size >= header_size);										// 断言：块大小至少能容纳头部
+	base_edata_init(extent_sn_next, &block->edata,							// 初始化该块对应的 edata（extent data）结构，用于管理这块内存
+	    (void *)((uintptr_t)block + header_size), block_size - header_size);// 实际可用内存从 header 之后开始，大小为 block_size - header_size
+	return block;															// 返回指向头部的指针
 }
 
 /*
